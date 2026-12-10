@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+HLS_DIR=/run/cam-hls
+LOG_FILE="$HLS_DIR/ffmpeg.log"
+PID_FILE="$HLS_DIR/ffmpeg.pid"
+LOCK_DIR="$HLS_DIR/control.lock.d"
+LOCK_TIMEOUT_SECONDS=5
+
+VIDEO_DEVICE=/dev/v4l/by-id/usb-SN0002_1080P_USB_Camera_46435000_P030100_SN0002-video-index0
+AUDIO_DEVICE=plughw:CARD=Camera,DEV=0
+ENABLE_AUDIO=0
+
+mkdir -p "$HLS_DIR"
+
+acquire_lock() {
+  local deadline lock_pid
+  deadline=$((SECONDS + LOCK_TIMEOUT_SECONDS))
+
+  while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+    lock_pid=""
+    if [[ -r "$LOCK_DIR/pid" ]]; then
+      read -r lock_pid <"$LOCK_DIR/pid" || true
+    fi
+
+    if [[ "$lock_pid" =~ ^[0-9]+$ ]] && ! kill -0 "$lock_pid" 2>/dev/null; then
+      rm -rf "$LOCK_DIR"
+      continue
+    fi
+
+    if (( SECONDS >= deadline )); then
+      echo "could not acquire control lock" >&2
+      exit 1
+    fi
+
+    sleep 0.1
+  done
+
+  echo "$$" >"$LOCK_DIR/pid"
+  trap 'rm -rf "$LOCK_DIR"' EXIT
+}
+
+acquire_lock
+
+log_error() {
+  echo "$*" | tee -a "$LOG_FILE" >&2
+}
+
+read_pid() {
+  [[ -s "$PID_FILE" ]] || return 1
+
+  local pid
+  read -r pid <"$PID_FILE" || return 1
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "$pid"
+}
+
+is_running() {
+  local pid cmdline
+  pid=$(read_pid) || return 1
+  [[ -r "/proc/$pid/cmdline" ]] || return 1
+
+  cmdline=$(tr '\0' ' ' <"/proc/$pid/cmdline") || return 1
+  [[ "$cmdline" == *ffmpeg* ]]
+}
+
+audio_available() {
+  arecord -L 2>/dev/null | grep -Fxq "$AUDIO_DEVICE"
+}
+
+clear_hls_files() {
+  rm -f "$HLS_DIR"/cam.m3u8 "$HLS_DIR"/cam*.ts "$HLS_DIR"/cam*.m4s "$HLS_DIR"/init.mp4
+}
+
+start_ffmpeg() {
+  if is_running; then
+    return
+  fi
+
+  rm -f "$PID_FILE" "$LOG_FILE"
+  clear_hls_files
+  : >"$LOG_FILE"
+
+  if [[ ! -e "$VIDEO_DEVICE" ]]; then
+    log_error "video device not found: $VIDEO_DEVICE"
+    return 1
+  fi
+
+  local audio_input=()
+  local audio_output=()
+  if [[ "$ENABLE_AUDIO" == 1 ]] && audio_available; then
+    audio_input=(-f alsa -thread_queue_size 512 -i "$AUDIO_DEVICE")
+    audio_output=(-c:a aac -b:a 128k -ar 44100 -ac 1)
+  else
+    log_error "audio disabled; starting video-only"
+    audio_output=(-an)
+  fi
+
+  /usr/bin/ffmpeg -nostdin -hide_banner -loglevel warning \
+    -f v4l2 -thread_queue_size 512 -input_format nv12 -video_size 1280x720 -framerate 15 -i "$VIDEO_DEVICE" \
+    "${audio_input[@]}" \
+    -c:v h264_v4l2m2m -pix_fmt yuv420p -b:v 2000k \
+    "${audio_output[@]}" \
+    -f hls -hls_segment_type fmp4 -hls_fmp4_init_filename init.mp4 \
+    -hls_time 4 -hls_list_size 12 -hls_flags delete_segments+omit_endlist \
+    -hls_segment_filename "$HLS_DIR/cam%05d.m4s" \
+    "$HLS_DIR/cam.m3u8" >>"$LOG_FILE" 2>&1 &
+
+  echo "$!" > "$PID_FILE"
+}
+
+stop_ffmpeg() {
+  if is_running; then
+    local pid
+    pid=$(read_pid)
+    kill "$pid" 2>/dev/null || true
+    sleep 1
+    kill -9 "$pid" 2>/dev/null || true
+  fi
+
+  rm -f "$PID_FILE"
+  clear_hls_files
+}
+
+case "${1:-}" in
+  start)
+    start_ffmpeg
+    ;;
+  stop)
+    stop_ffmpeg
+    ;;
+  *)
+    echo "usage: $0 {start|stop}" >&2
+    exit 2
+    ;;
+esac
